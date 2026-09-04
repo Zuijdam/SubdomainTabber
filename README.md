@@ -11,13 +11,20 @@ Prerequisites
 Quick install
 
 ```bash
-python3 -m pip install --user -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
+
+An environment (`.venv`) is a separate Python workspace for this project. It
+keeps `dnspython` isolated from your system Python and avoids permission or
+package-version conflicts. `source .venv/bin/activate` switches the terminal
+to that workspace; run it again whenever you open a new terminal.
 
 Run
 
 ```bash
-python3 run.py
+python run.py
 # or make it executable and run
 ./run.py
 ```
