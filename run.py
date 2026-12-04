@@ -8,6 +8,8 @@ import sys
 from urllib.parse import urlparse
 import urllib.request
 import urllib.parse
+import urllib.error
+import time
 import json
 import webbrowser
 
@@ -60,31 +62,105 @@ def print_records(domain: str, types=RECORD_TYPES):
                 print("  ", v)
     print()
 
-def query_crtsh(domain: str, timeout: int = 10):
-    """Query crt.sh (certificate transparency) and return a set of hostnames related to domain."""
+USER_AGENT = "SubdomainTabber/1.1 (+https://github.com/zuijdam/SubdomainTabber)"
+
+
+def _filter_names(names, domain: str):
+    """Normalise hostnames and keep only those within the target domain."""
     found = set()
-    try:
-        q = urllib.parse.quote(f"%.{domain}")
-        url = f"https://crt.sh/?q={q}&output=json"
-        req = urllib.request.Request(url, headers={"User-Agent": "curl/7.64"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = r.read()
-        if not data:
-            return found
-        parsed = json.loads(data.decode("utf-8"))
-        for entry in parsed:
-            name_value = entry.get("name_value", "")
-            for name in name_value.splitlines():
-                name = name.strip().rstrip(".")
-                if not name:
-                    continue
-                # include only names within the target domain
-                if name == domain or name.endswith("." + domain):
-                    found.add(name)
-    except Exception:
-        # ignore failures (network, rate-limit, parsing)
-        pass
+    for name in names:
+        name = name.strip().lower().rstrip(".")
+        if name.startswith("*."):
+            name = name[2:]
+        if name and (name == domain or name.endswith("." + domain)):
+            found.add(name)
     return found
+
+
+def _http_get_json(url: str, timeout: int):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read()
+    if not data.strip():
+        return []
+    try:
+        return json.loads(data.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        # crt.sh sometimes answers 200 with an HTML error page when overloaded
+        raise ValueError("response was not JSON (service overloaded?)")
+
+
+def query_crtsh(domain: str, timeout: int = 90, retries: int = 3):
+    """Query crt.sh (certificate transparency). Returns (names, error_or_None).
+
+    crt.sh is often slow or overloaded: wildcard queries regularly take
+    30-60 seconds or fail with 502/503/429, so use a long timeout and retry
+    with backoff instead of silently giving up.
+    """
+    q = urllib.parse.quote(f"%.{domain}")
+    url = f"https://crt.sh/?q={q}&output=json"
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            parsed = _http_get_json(url, timeout)
+            names = []
+            for entry in parsed:
+                names.extend(entry.get("name_value", "").splitlines())
+                names.append(entry.get("common_name", "") or "")
+            return _filter_names(names, domain), None
+        except urllib.error.HTTPError as e:
+            last_err = f"HTTP {e.code}"
+        except Exception as e:  # timeout, connection reset, bad JSON, ...
+            last_err = str(e) or e.__class__.__name__
+        if attempt < retries:
+            wait = 5 * attempt
+            print(f"  crt.sh attempt {attempt}/{retries} failed ({last_err}); retrying in {wait}s...")
+            time.sleep(wait)
+    return set(), last_err
+
+
+def query_certspotter(domain: str, timeout: int = 30, max_pages: int = 10):
+    """Fallback: Cert Spotter public API (no key needed, rate-limited).
+
+    Returns (names, error_or_None).
+    """
+    names = []
+    after = None
+    try:
+        for _ in range(max_pages):
+            params = {"domain": domain, "include_subdomains": "true", "expand": "dns_names"}
+            if after:
+                params["after"] = after
+            url = "https://api.certspotter.com/v1/issuances?" + urllib.parse.urlencode(params)
+            page = _http_get_json(url, timeout)
+            if not page:
+                break
+            for entry in page:
+                names.extend(entry.get("dns_names", []))
+            after = page[-1].get("id")
+            if not after:
+                break
+    except urllib.error.HTTPError as e:
+        return _filter_names(names, domain), f"HTTP {e.code}"
+    except Exception as e:
+        return _filter_names(names, domain), str(e) or e.__class__.__name__
+    return _filter_names(names, domain), None
+
+
+def find_cert_names(domain: str):
+    """Query crt.sh, and fall back to / supplement with Cert Spotter."""
+    print("Querying crt.sh for certificate hostnames (passive, can take up to a minute)...")
+    names, err = query_crtsh(domain)
+    if err:
+        print(f"  crt.sh failed: {err}")
+    if err or not names:
+        print("Querying Cert Spotter as fallback...")
+        cs_names, cs_err = query_certspotter(domain)
+        if cs_err:
+            print(f"  Cert Spotter failed: {cs_err}")
+        names |= cs_names
+    return names
+
 
 def open_host_tabs(names):
     """Open each discovered hostname directly (https://<hostname>) in new browser tabs."""
@@ -104,10 +180,9 @@ def main():
         return
     print_records(domain)
 
-    print("Querying crt.sh for certificate hostnames (passive)...")
-    crt_names = query_crtsh(domain)
+    crt_names = find_cert_names(domain)
     if crt_names:
-        print(f"\ncrt.sh results ({len(crt_names)} unique names):")
+        print(f"\nCertificate transparency results ({len(crt_names)} unique names):")
         for n in sorted(crt_names):
             print(" ", n)
 
@@ -119,7 +194,7 @@ def main():
         else:
             print("Skipped opening host pages.")
     else:
-        print("\ncrt.sh returned no names or the query failed/was rate-limited.")
+        print("\nNo certificate names found (see errors above, if any).")
 
 if __name__ == "__main__":
     main()
